@@ -1,3 +1,5 @@
 build/
 outputs/
 src/wpg.egg-info
+results/
+.venv/
