@@ -80,11 +80,17 @@ def from_samples(states: np.ndarray, actions: np.ndarray, source: str, ref: str)
     return Traj(states[:n], actions[:n].copy(), source, ref)
 
 
-def to_text(traj: Traj) -> str:
+def crop(traj: Traj, n: int) -> Traj:
+    """The first n steps of a trajectory."""
+    return Traj(traj.states[:n], traj.actions[:n], traj.source, traj.ref)
+
+
+def to_text(traj: Traj, show_end: bool = True) -> str:
     """
     One line per step. The action on the last step is never shown: games logged from
     the simulator cannot tell what the poacher did on its last step, so showing it only
-    for sampled trajectories would give them away.
+    for sampled trajectories would give them away. With show_end=False the line saying
+    how long the game lasted is left out, for cropped trajectories.
     """
     lines = []
     for t, (s, a) in enumerate(zip(traj.states, traj.actions)):
@@ -93,7 +99,8 @@ def to_text(traj: Traj) -> str:
         lines.append(f"t={t:<3d} dist={st.distance:<2d} sees_drone={'Y' if st.sees_drone else 'N'} "
                      f"hiding={'Y' if st.hiding else 'N'} jammer={'Y' if st.using_jammer else 'N'} "
                      f"-> {action}")
-    lines.append(f"(game over after {len(traj.states)} steps)")
+    if show_end:
+        lines.append(f"(game over after {len(traj.states)} steps)")
     return '\n'.join(lines)
 
 
@@ -127,15 +134,23 @@ object only, on the last line, in this form:
 {"reasoning": "<one or two sentences>", "human": "A" or "B", "confidence": <0.5 to 1.0>}"""
 
 
-def build_prompt(a: Traj, b: Traj, examples: list[Traj]) -> str:
+def build_prompt(a: Traj, b: Traj, examples: list[Traj], match_length: bool = False) -> str:
+    """
+    With match_length, both trajectories are cut to the length of the shorter one and
+    the game-over line is left out, so the LLM cannot use game length or the ending.
+    """
+    if match_length:
+        n = min(len(a.states), len(b.states))
+        a, b = crop(a, n), crop(b, n)
+    show_end = not match_length
     parts = []
     if examples:
         parts.append("Here are some example trajectories, all played by humans:")
         for i, ex in enumerate(examples, 1):
-            parts.append(f"<example_{i}>\n{to_text(ex)}\n</example_{i}>")
+            parts.append(f"<example_{i}>\n{to_text(ex, show_end)}\n</example_{i}>")
         parts.append("Now the test:")
-    parts.append(f"<trajectory_A>\n{to_text(a)}\n</trajectory_A>")
-    parts.append(f"<trajectory_B>\n{to_text(b)}\n</trajectory_B>")
+    parts.append(f"<trajectory_A>\n{to_text(a, show_end)}\n</trajectory_A>")
+    parts.append(f"<trajectory_B>\n{to_text(b, show_end)}\n</trajectory_B>")
     parts.append(QUESTION)
     return '\n\n'.join(parts)
 
@@ -151,8 +166,12 @@ def parse_answer(text: str) -> dict:
         if human in ('A', 'B'):
             return {'human': human, 'confidence': _to_float(obj.get('confidence')),
                     'reasoning': str(obj.get('reasoning', ''))}
-    found = re.findall(r'\b([AB])\b', text)
-    return {'human': found[-1] if found else None, 'confidence': None, 'reasoning': text[-300:]}
+    # Fallbacks that only accept an explicit answer, not a passing mention of "trajectory A"
+    found = re.findall(r'"human"\s*:\s*"([AB])"', text, re.IGNORECASE)
+    if not found:
+        last_line = text.strip().splitlines()[-1].strip(' .*"\'') if text.strip() else ''
+        found = [last_line.upper()] if last_line.upper() in ('A', 'B') else []
+    return {'human': found[-1].upper() if found else None, 'confidence': None, 'reasoning': text[-300:]}
 
 
 def _to_float(x) -> float | None:
@@ -185,10 +204,15 @@ class AnthropicBackend(Backend):
     def ask(self, system: str, prompt: str) -> str:
         # No temperature argument: newer versions of the anthropic library do not accept it
         reply = self.client.messages.create(
-            model=self.model, max_tokens=600, system=system,
+            model=self.model, max_tokens=4000, system=system,
             messages=[{'role': 'user', 'content': prompt}],
         )
-        return ''.join(block.text for block in reply.content if getattr(block, 'type', '') == 'text')
+        text = ''.join(block.text for block in reply.content if getattr(block, 'type', '') == 'text')
+        if not text.strip():
+            # Record why the reply is empty (e.g. the token budget ran out during reasoning)
+            kinds = [getattr(block, 'type', '?') for block in reply.content]
+            text = f"[empty reply: stop_reason={getattr(reply, 'stop_reason', None)}, blocks={kinds}]"
+        return text
 
 
 class OpenAIBackend(Backend):
@@ -367,6 +391,8 @@ def parse_args(argv=None):
     p.add_argument('--alpha', type=float, default=1.0, help="smoothing for T and BC")
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--out', type=Path, default=Path('results/llm_discriminator'))
+    p.add_argument('--match-length', action='store_true',
+                   help="cut both trajectories in a pair to the shorter one's length and hide the game length")
     p.add_argument('--dry-run', action='store_true', help="write the prompts without calling the LLM")
     return p.parse_args(argv)
 
@@ -431,7 +457,7 @@ def main(argv=None):
             for p in pairs:
                 f.write(json.dumps({'pair_id': p.pair_id, 'condition': p.condition,
                                     'human_slot': p.human_slot, 'system': SYSTEM_PROMPT,
-                                    'prompt': build_prompt(p.a, p.b, examples)}) + '\n')
+                                    'prompt': build_prompt(p.a, p.b, examples, args.match_length)}) + '\n')
         print(f"dry run: wrote {len(pairs)} prompts to {args.out / 'prompts.jsonl'}")
         return
 
@@ -447,14 +473,20 @@ def main(argv=None):
     backend = make_backend(args.backend, args.model)
 
     def run(pair: Pair) -> dict:
-        reply = ask_with_retries(backend, SYSTEM_PROMPT, build_prompt(pair.a, pair.b, examples))
+        prompt = build_prompt(pair.a, pair.b, examples, args.match_length)
+        reply = ask_with_retries(backend, SYSTEM_PROMPT, prompt)
         ans = parse_answer(reply)
+        if ans['human'] is None:
+            # Ask once more if the reply could not be read (cut off or empty)
+            reply = ask_with_retries(backend, SYSTEM_PROMPT, prompt)
+            ans = parse_answer(reply)
         return {
             'pair_id': pair.pair_id, 'condition': pair.condition, 'human_slot': pair.human_slot,
             'answer': ans['human'], 'correct': ans['human'] == pair.human_slot,
             'confidence': ans['confidence'], 'reasoning': ans['reasoning'],
             'a_source': pair.a.source, 'a_ref': pair.a.ref, 'a_len': len(pair.a.states),
             'b_source': pair.b.source, 'b_ref': pair.b.ref, 'b_len': len(pair.b.states),
+            'shown_len': min(len(pair.a.states), len(pair.b.states)) if args.match_length else None,
             'backend': backend.name, 'model': getattr(backend, 'model', None), 'raw': reply,
         }
 
