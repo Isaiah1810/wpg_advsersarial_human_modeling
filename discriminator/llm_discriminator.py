@@ -183,11 +183,12 @@ class AnthropicBackend(Backend):
         self.model = model
 
     def ask(self, system: str, prompt: str) -> str:
+        # No temperature argument: newer versions of the anthropic library do not accept it
         reply = self.client.messages.create(
-            model=self.model, max_tokens=600, temperature=0.0, system=system,
+            model=self.model, max_tokens=600, system=system,
             messages=[{'role': 'user', 'content': prompt}],
         )
-        return ''.join(block.text for block in reply.content if block.type == 'text')
+        return ''.join(block.text for block in reply.content if getattr(block, 'type', '') == 'text')
 
 
 class OpenAIBackend(Backend):
@@ -232,12 +233,16 @@ def make_backend(name: str, model: str | None) -> Backend:
     raise ValueError(f"unknown backend {name}")
 
 
+# Errors that will not go away by retrying (wrong key, wrong model name, bad request)
+_NO_RETRY = ('AuthenticationError', 'PermissionDeniedError', 'NotFoundError', 'BadRequestError')
+
+
 def ask_with_retries(backend: Backend, system: str, prompt: str, tries: int = 4) -> str:
     for attempt in range(tries):
         try:
             return backend.ask(system, prompt)
-        except Exception as err:  # rate limits, timeouts
-            if attempt == tries - 1:
+        except Exception as err:  # rate limits, timeouts, server errors
+            if attempt == tries - 1 or type(err).__name__ in _NO_RETRY:
                 raise
             wait = 2 ** attempt * 5
             print(f"  LLM call failed ({type(err).__name__}: {err}); retrying in {wait}s", file=sys.stderr)
@@ -308,7 +313,7 @@ def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     p = k / n
     center = (p + z * z / (2 * n)) / (1 + z * z / n)
     half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
-    return center - half, center + half
+    return max(0.0, center - half), min(1.0, center + half)
 
 
 def binomial_p_value(k: int, n: int) -> float:
