@@ -171,7 +171,15 @@ def find_runs(roots: list[Path]) -> list[Path]:
 
 
 def load_episodes(roots: list[Path]) -> list[Episode]:
-    return [load_episode(run) for run in find_runs(roots)]
+    """Load every run under roots, skipping games with no steps (e.g. sessions closed before playing)."""
+    episodes = []
+    for run in find_runs(roots):
+        ep = load_episode(run)
+        if len(ep.states) == 0:
+            print(f"skipping empty game: {run}")
+            continue
+        episodes.append(ep)
+    return episodes
 
 
 def build_demos(episodes: list[Episode], horizon: int) -> list[Trajectory]:
