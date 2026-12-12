@@ -87,6 +87,7 @@ def build_model(program, properties):
     formulas = [_get(p, "raw_formula") for p in properties]
     options = stormpy.BuilderOptions(formulas)
     options.set_build_state_valuations()
+    options.set_build_all_labels()
     options.set_build_choice_labels()
     if hasattr(options, "set_build_choice_origins"):
         options.set_build_choice_origins()
@@ -299,6 +300,55 @@ def evaluate_strategy(n, choice, succ, rew, inf_states, iters=100000, eps=1e-10)
 
 
 # --------------------------------------------------------------------------
+# Bounded reachability under the synthesized policy
+# --------------------------------------------------------------------------
+REACH_LABEL = "__policy_reach_goal"
+
+
+def load_program(path, reach_expr):
+    """
+    Parse the PRISM file, adding a label for the reach expression (e.g. distance=0).
+
+    The label is appended to the model source instead of being put into a property
+    on purpose: if Storm sees `F distance=0` while building, it makes those states
+    absorbing, which would change the reward-maximization problem.
+    """
+    if reach_expr is None:
+        return stormpy.parse_prism_program(path)
+    import os
+    import tempfile
+    with open(path) as f:
+        src = f.read()
+    src += f'\n\nlabel "{REACH_LABEL}" = ({reach_expr});\n'
+    fd, tmp = tempfile.mkstemp(suffix=".nm")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(src)
+        return stormpy.parse_prism_program(tmp)
+    finally:
+        os.remove(tmp)
+
+
+def bounded_reach_under_policy(model, policy_rows, goal, steps):
+    """
+    P(reach goal within `steps` steps) for every state, when the poacher follows
+    policy_rows: state -> {global row index: probability}.
+    """
+    T = model.transition_matrix
+    succ = {}
+    for dist in policy_rows.values():
+        for r in dist:
+            if r not in succ:
+                succ[r] = [(e.column, _entry_value(e)) for e in T.get_row(r)]
+    p = [1.0 if st in goal else 0.0 for st in range(model.nr_states)]
+    for _ in range(steps):
+        p = [1.0 if st in goal else
+             sum(q * sum(pr * p[t] for t, pr in succ[r]) for r, q in policy_rows[st].items())
+             for st in range(model.nr_states)]
+    return p
+
+
+# --------------------------------------------------------------------------
 def build_property(reward, target, custom):
     if custom:
         return custom
@@ -319,15 +369,31 @@ def main():
                          'Omit to maximize total reward R{"r"}max=? [C].')
     ap.add_argument("--property", "-p", default=None, help="Custom property string (overrides --target)")
     ap.add_argument("--constants", "-c", default="", help='Undefined constants, e.g. "N=10,p=0.3"')
-    ap.add_argument("--output", "-o", default="poacher_policy.strat", help="Output file (default: poacher_policy.strat)")
+    ap.add_argument("--output", "-o", default="poacher_policy", help="Output file (default: poacher_policy)")
     ap.add_argument("--tol", type=float, default=1e-4,
                     help="Relative tolerance for treating actions as optimal in the "
                          "total-reward fallback (default 1e-4)")
+    ap.add_argument("--reach", default="distance=0",
+                    help='PRISM expression (or label name) whose bounded reachability probability '
+                         'is computed under the synthesized policy (default: "distance=0"). '
+                         'Pass "" to skip.')
+    ap.add_argument("--steps", type=int, default=200,
+                    help="Step bound for the reachability probability (default: 200)")
     ap.add_argument("--json", action="store_true", help="Write the policy as JSON instead of plain text")
     args = ap.parse_args()
 
     # ---- Parse program ---------------------------------------------------
-    program = stormpy.parse_prism_program(args.model)
+    reach_expr = args.reach.strip() or None
+    reach_is_label = False
+    if reach_expr is not None:
+        plain = stormpy.parse_prism_program(args.model)
+        reach_is_label = reach_expr.strip('"') in [lab.name for lab in plain.labels]
+    try:
+        program = load_program(args.model, None if reach_is_label else reach_expr)
+    except Exception as exc:
+        print(f"error: could not use --reach expression '{reach_expr}' with this model: {exc}",
+              file=sys.stderr)
+        return 1
     program = instantiate_constants(program, args.constants)
 
     if program.model_type.name != "MDP":
@@ -404,23 +470,28 @@ def main():
         return f"choice_{local_choice}"
 
     policy = []
+    policy_rows = {}
     for state in model.states:
         sid = state.id
         val = state_valuation(valuations, sid)
         if fallback_choice is not None:
             row = fallback_choice[sid]
             acts = {action_name(sid, row - model.transition_matrix.get_row_group_start(sid)): 1.0}
+            policy_rows[sid] = {row: 1.0}
             choice = None
         else:
             choice = scheduler.get_choice(sid)
         if choice is None:
             pass
         elif choice.deterministic:
-            acts = {action_name(sid, choice.get_deterministic_choice()): 1.0}
+            local = choice.get_deterministic_choice()
+            acts = {action_name(sid, local): 1.0}
+            policy_rows[sid] = {model.get_choice_index(sid, local): 1.0}
         else:
             dist = choice.get_choice_as_distribution() if hasattr(choice, "get_choice_as_distribution") \
                 else choice.get_choice()
             acts = {action_name(sid, c): float(p) for c, p in dist}
+            policy_rows[sid] = {model.get_choice_index(sid, c): float(p) for c, p in dist}
         value = float(value_at(result, sid))
         policy.append({
             "state": sid,
@@ -449,6 +520,39 @@ def main():
                 f.write(f"{mark}{e['state']} | {vstr} | {astr} | {e['value']}\n")
 
     print(f"Wrote strategy for {len(policy)} states to {args.output}")
+
+    # ---- Probability of reaching the --reach states within --steps steps ---
+    if reach_expr is not None:
+        label = reach_expr.strip('"') if reach_is_label else REACH_LABEL
+        goal = {st for st in range(model.nr_states) if label in model.labeling.get_labels_of_state(st)}
+        bounded = f'F<={args.steps} "{label}"'
+        print(f"\nReachability of {reach_expr} within {args.steps} steps "
+              f"({len(goal)} of {model.nr_states} states satisfy it):")
+        probs = bounded_reach_under_policy(model, policy_rows, goal, args.steps)
+        p_init = probs[init]
+        print(f"  under the synthesized policy:  P = {p_init:.6f}")
+        # Context: best and worst case over all poacher strategies.
+        for opt in ("max", "min"):
+            prop = parse_properties(f"P{opt}=? [{bounded}]", program)[0]
+            res = stormpy.model_checking(model, prop)
+            print(f"  P{opt} over all strategies:     P = {float(value_at(res, init)):.6f}")
+        if args.target:
+            print("  note: with --target, Storm makes target states absorbing in the built model, "
+                  "so the poacher stops moving once the target is reached.")
+
+        if args.json:
+            with open(args.output) as f:
+                data = json.load(f)
+            data["reachability"] = {"expression": reach_expr, "steps": args.steps,
+                                    "probability_initial": p_init}
+            for e in data["policy"]:
+                e["reach_probability"] = probs[e["state"]]
+            with open(args.output, "w") as f:
+                json.dump(data, f, indent=2)
+        else:
+            with open(args.output, "a") as f:
+                f.write(f"# P(F<={args.steps} {reach_expr}) under this policy "
+                        f"from the initial state: {p_init}\n")
     return 0
 
 
